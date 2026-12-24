@@ -5,7 +5,7 @@ on:
 
 jobs:
   build:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - name: Install build dependencies
         run: |
@@ -16,10 +16,14 @@ jobs:
       - name: Download and verify OpenWrt 25.12.7 SDK
         run: |
           SDK="openwrt-sdk-25.12.7-armsr-armv8_gcc-14.3.0_musl.Linux-x86_64.tar.zst"
-          wget -q "https://downloads.openwrt.org/releases/25.12.7/targets/armsr/armv8/${SDK}"
+          wget -nv "https://downloads.openwrt.org/releases/25.12.7/targets/armsr/armv8/${SDK}"
           echo "ad105188a7a5152096a49123c679d0a2ffdb921dedb3c0d048b726568abf4d34  ${SDK}" | sha256sum -c -
           tar --zstd -xf "${SDK}"
-          mv openwrt-sdk-25.12.7-* sdk
+          rm -f "${SDK}"
+          SDK_DIR="$(find . -maxdepth 1 -type d -name 'openwrt-sdk-25.12.7-*' | head -n 1)"
+          test -n "$SDK_DIR"
+          mv "$SDK_DIR" sdk
+          ls -ld sdk
 
       - name: Prepare feeds and OpenAppFilter source
         working-directory: sdk
@@ -27,28 +31,40 @@ jobs:
           ./scripts/feeds update -a
           ./scripts/feeds install -a
           git clone --depth=1 https://github.com/destan19/OpenAppFilter.git /tmp/oaf-src
+          echo "=== OpenAppFilter root ==="
+          ls -la /tmp/oaf-src
           mkdir -p /tmp/oaf-pkgs
           : > /tmp/oaf-pkgs/dirs.txt
-          find /tmp/oaf-src -maxdepth 3 -name "Makefile" -exec grep -lE "^define (Kernel)?Package/" {} + | while read -r mf; do
-            d="$(dirname "$mf")"
-            name="$(basename "$d")"
-            if [ ! -e "package/${name}" ]; then
-              cp -r "$d" package/
+          for name in oaf open-app-filter luci-app-oaf; do
+            if [ -d "/tmp/oaf-src/${name}" ]; then
+              rm -rf "package/feeds/packages/${name}" "package/feeds/luci/${name}" "package/${name}"
+              cp -r "/tmp/oaf-src/${name}" "package/${name}"
+              echo "$name" >> /tmp/oaf-pkgs/dirs.txt
             fi
-            echo "$name" >> /tmp/oaf-pkgs/dirs.txt
           done
-          sort -u /tmp/oaf-pkgs/dirs.txt -o /tmp/oaf-pkgs/dirs.txt
           echo "=== Detected package dirs ==="
           cat /tmp/oaf-pkgs/dirs.txt
+          test -s /tmp/oaf-pkgs/dirs.txt
 
       - name: Configure and compile OAF packages
         working-directory: sdk
         run: |
-          grep -rohE "^define KernelPackage/[A-Za-z0-9._-]+[[:space:]]*$" /tmp/oaf-src/ | sed 's|define KernelPackage/|CONFIG_PACKAGE_kmod-|; s|[[:space:]]*$|=m|' >> .config || true
-          grep -rohE "^define Package/[A-Za-z0-9._-]+[[:space:]]*$" /tmp/oaf-src/ | sed 's|define Package/|CONFIG_PACKAGE_|; s|[[:space:]]*$|=m|' >> .config || true
+          for name in oaf open-app-filter luci-app-oaf; do
+            mf="package/${name}/Makefile"
+            if [ -f "$mf" ]; then
+              grep -oE '^define (KernelPackage|Package)/[A-Za-z0-9._-]+[[:space:]]*$' "$mf" \
+                | sed 's|^define KernelPackage/|CONFIG_PACKAGE_kmod-|; s|^define Package/|CONFIG_PACKAGE_|; s|[[:space:]]*$|=m|' \
+                >> .config || true
+            fi
+          done
+          printf '%s\n' \
+            'CONFIG_PACKAGE_kmod-oaf=m' \
+            'CONFIG_PACKAGE_appfilter=m' \
+            'CONFIG_PACKAGE_open-app-filter=m' \
+            'CONFIG_PACKAGE_luci-app-oaf=m' >> .config
           make defconfig
-          grep -E "CONFIG_PACKAGE_.*(oaf|appfilter)" .config || true
-          test -s /tmp/oaf-pkgs/dirs.txt
+          echo "=== Enabled OAF config ==="
+          grep -E 'CONFIG_PACKAGE_.*(oaf|appfilter)' .config || true
           FAILED=0
           while read -r name; do
             echo "=== Compiling package/${name} ==="
@@ -61,15 +77,19 @@ jobs:
 
       - name: Collect built APK files
         if: always()
-        working-directory: sdk
         run: |
-          mkdir -p ../output
-          find bin/ -type f \( -name "*oaf*.apk" -o -name "*appfilter*.apk" \) -exec cp -v {} ../output/ \; || true
-          ls -lh ../output/
+          mkdir -p output
+          if [ -d sdk/bin ]; then
+            echo "=== All APK files in sdk/bin ==="
+            find sdk/bin/ -type f -name '*.apk' || true
+            find sdk/bin/ -type f \( -name '*oaf*.apk' -o -name '*appfilter*.apk' \) -exec cp -v {} output/ \; || true
+          fi
+          echo "=== Collected APKs ==="
+          ls -lh output/
 
       - name: Upload APK artifacts
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: openwrt-25.12.7-armsr-armv8-oaf-apks
           path: output/*.apk
